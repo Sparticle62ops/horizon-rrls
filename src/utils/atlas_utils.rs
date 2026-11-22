@@ -33,6 +33,9 @@ pub enum Preparations {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AtlasLoad {
     Pending,
+    /// Claimed: the load runs outside the future's lock (re-entrant
+    /// `drive` calls see this and no-op instead of deadlocking).
+    Running,
     Done(Preparations),
 }
 
@@ -86,30 +89,42 @@ impl PendingAtlases {
     /// exceptionally logs, removes, returns null. A done future is a no-op.
     pub fn drive(&self, entry: &AtlasEntry) -> Arc<Mutex<AtlasLoad>> {
         let future = self.reload_atlas(entry);
-        {
+        // Claim the load under the lock, then release it before the
+        // schedule/upload callbacks run: a callback that re-enters
+        // `drive` on the same atlas sees `Running` and no-ops instead of
+        // deadlocking on the held lock.
+        let claimed = {
             let mut state = future.lock().expect("rrls atlas load");
-        if matches!(*state, AtlasLoad::Pending) {
-            let outcome = (entry.schedule_load)(entry.max_mipmap_levels).map_err(|_| ());
-            match outcome {
-                Ok(p) => {
-                    (entry.upload)(&p);
-                    *state = AtlasLoad::Done(Preparations::Ready);
-                }
-                Err(()) => {
-                    log_error(&format!(
-                        "Failed to force-reload atlas '{}'!",
-                        entry.definition_location
-                    ));
-                    *state = AtlasLoad::Done(Preparations::Failed);
-                }
+            if matches!(*state, AtlasLoad::Pending) {
+                *state = AtlasLoad::Running;
+                true
+            } else {
+                false
             }
-            drop(state);
-            self.map
-                .lock()
-                .expect("rrls pending atlases")
-                .remove(&entry.definition_location);
+        };
+        if !claimed {
+            return future;
+        }
+        let outcome = (entry.schedule_load)(entry.max_mipmap_levels).map_err(|_| ());
+        match outcome {
+            Ok(p) => {
+                (entry.upload)(&p);
+                let mut state = future.lock().expect("rrls atlas load");
+                *state = AtlasLoad::Done(Preparations::Ready);
+            }
+            Err(()) => {
+                log_error(&format!(
+                    "Failed to force-reload atlas '{}'!",
+                    entry.definition_location
+                ));
+                let mut state = future.lock().expect("rrls atlas load");
+                *state = AtlasLoad::Done(Preparations::Failed);
             }
         }
+        self.map
+            .lock()
+            .expect("rrls pending atlases")
+            .remove(&entry.definition_location);
         future
     }
 

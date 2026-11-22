@@ -21,7 +21,8 @@ use super::{DoubleLoad, HideType, Type};
 use crate::utils::ease::Ease as EaseChoice;
 
 /// Every field of the upstream interface, in declaration order.
-#[derive(Debug, Clone, PartialEq)]
+use serde::{Deserialize, Serialize};
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RrlsConfig {
     pub hide_type: HideType,
     pub block_overlay: bool,

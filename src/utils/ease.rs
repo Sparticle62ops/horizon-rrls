@@ -13,7 +13,8 @@
 
 use super::easing;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Ease {
     Linear,          // 0
     Constant,        // 1

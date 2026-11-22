@@ -37,6 +37,9 @@ pub enum TextureContents {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TextureLoad {
     Pending,
+    /// Claimed: the load runs outside the future's lock (re-entrant
+    /// `drive` calls see this and no-op instead of deadlocking).
+    Running,
     Done(TextureContents),
 }
 
@@ -78,27 +81,41 @@ impl PendingTextures {
         loader: impl FnOnce() -> Result<TextureContents, ()>,
     ) -> Arc<Mutex<TextureLoad>> {
         let future = self.reload_texture(rl.to_string());
+        // Claim the load under the lock, then release it before the loader
+        // runs: a loader that re-enters `drive` on the same key sees
+        // `Running` and no-ops instead of deadlocking on the held lock.
+        let claimed = {
+            let mut state = future.lock().expect("rrls texture load");
+            if matches!(*state, TextureLoad::Pending) {
+                *state = TextureLoad::Running;
+                true
+            } else {
+                false
+            }
+        };
+        if !claimed {
+            // Done or already in flight: no-op, like re-driving a
+            // completed future.
+            return future;
+        }
+        log_info(&format!("Reloading texture '{}'!", rl));
+        let outcome = match loader() {
+            Ok(c) => TextureContents::Loaded,
+            Err(()) => {
+                log_error("Failed to force-reload texture!");
+                TextureContents::Failed
+            }
+        };
         {
             let mut state = future.lock().expect("rrls texture load");
-        if matches!(*state, TextureLoad::Pending) {
-            log_info(&format!("Reloading texture '{}'!", rl));
-            let outcome = match loader() {
-                Ok(c) => TextureContents::Loaded,
-                Err(()) => {
-                    log_error("Failed to force-reload texture!");
-                    TextureContents::Failed
-                }
-            };
             *state = TextureLoad::Done(outcome);
-            drop(state);
-            // whenComplete cleanup: outside the entry call, otherwise
-            // "Recursive update" (upstream comment kept).
-            self.map
-                .lock()
-                .expect("rrls pending textures")
-                .remove(rl);
-            }
         }
+        // whenComplete cleanup: outside the entry call, otherwise
+        // "Recursive update" (upstream comment kept).
+        self.map
+            .lock()
+            .expect("rrls pending textures")
+            .remove(rl);
         future
     }
 
